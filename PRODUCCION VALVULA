@@ -1,0 +1,1666 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sistema de Inventario</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <style>
+        /* Estilos personalizados para el toggle */
+        .toggle-checkbox {
+            position: absolute;
+            left: 0;
+            margin: 0;
+            top: 0;
+            height: 100%;
+            width: 100%;
+            opacity: 0;
+            cursor: pointer;
+            z-index: 10;
+        }
+        .toggle-label {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background-color: #e5e7eb; /* gray-200 */
+            border-radius: 9999px;
+            transition: background-color 0.2s;
+        }
+        .toggle-label:after {
+            content: '';
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            width: 20px;
+            height: 20px;
+            background-color: white;
+            border-radius: 9999px;
+            transition: transform 0.2s, background-color 0.2s;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+        }
+        .toggle-checkbox:checked + .toggle-label {
+            background-color: #34d399; /* emerald-400 */
+        }
+        .toggle-checkbox:checked + .toggle-label:after {
+            transform: translateX(24px);
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <script type="module">
+        // --- Configuración e Inicialización de Firebase ---
+        // Se definen las importaciones pero solo se ejecutan si el protocolo no es 'file:'
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Variables globales (solo relevantes si NO estamos en file://)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'inventario-bolsa';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        let db, auth;
+        let currentUserId = 'default_user';
+
+        // Función para inicializar Firebase (solo llamada si NO es file://)
+        async function initFirebaseServices() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+                currentUserId = auth.currentUser.uid;
+
+                window.firebaseDB = {
+                    getDoc: (path) => getDoc(doc(db, 'inventario', path)),
+                    setDoc: (path, data) => setDoc(doc(db, 'inventario', path), data),
+                    onSnapshot: (path, callback) => onSnapshot(doc(db, 'inventario', path), callback)
+                };
+                return true;
+            } catch (e) {
+                console.error("Auth or Firebase Init error:", e);
+                return false;
+            }
+        }
+
+        window.firebaseInit = initFirebaseServices;
+        window.firebaseReady = true; // Se mantiene para compatibilidad con el hook
+        window.dispatchEvent(new Event('firebaseReady'));
+        // --- FIN Configuración e Inicialización de Firebase ---
+    </script>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // Datos iniciales de la aplicación, usados como fallback si Firebase falla o está en modo local
+        const initialDataFallback = {
+            marcas: ['Sandy', 'Manantial', 'Aguagol', 'Ozono', 'Doral', 'Chucky', 'Galeras', 'Fresh Water'],
+            valvulas: { stock: 5000 }, 
+            trabajadores: [
+                { nombre: 'Andrea', produccion: { 'Sandy': 1500, 'Manantial': 300, 'Aguagol': 500 }, deductValves: true },
+                { nombre: 'Sebastian', produccion: { 'Ozono': 100, 'Doral': 700, 'Chucky': 1000 }, deductValves: true },
+                { nombre: 'Ricardo', produccion: { 'Ozono': 1000, 'Galeras': 500, 'Fresh Water': 700 }, deductValves: false }
+            ],
+            ventas: { 'Ozono': 300 },
+            historial: [
+                { id: Date.now() + 1, fecha: new Date().toISOString(), tipo: 'produccion', trabajador: 'Andrea', marca: 'Sandy', cantidad: 1500, deductValves: true },
+                { id: Date.now() + 2, fecha: new Date().toISOString(), tipo: 'venta', marca: 'Ozono', cantidad: 300, deductValves: false }
+            ]
+        };
+
+
+        const useFirebaseData = () => {
+            const [datos, setDatos] = useState(null);
+            const [conectado, setConectado] = useState(false);
+            const [cargando, setCargando] = useState(true);
+            const [isLocalFile, setIsLocalFile] = useState(false);
+            const datosEnMemoria = useRef(initialDataFallback); // Para persistir datos en memoria en modo local
+
+            // Implementación simplificada de 'actualizarDatos' para el modo local
+            const actualizarDatosMemoria = (nuevosDatos) => {
+                datosEnMemoria.current = nuevosDatos;
+                setDatos(nuevosDatos);
+                console.log("Datos actualizados en memoria (no guardados en Firebase).");
+            };
+
+
+            useEffect(() => {
+                const initData = async () => {
+                    // 1. Verificar protocolo
+                    const protocol = window.location.protocol;
+                    const isLocal = protocol === 'file:';
+                    setIsLocalFile(isLocal);
+
+                    if (isLocal) {
+                        // 2. MODO LOCAL (file://): Cargar datos iniciales y terminar
+                        console.warn("Ejecutando en MODO LOCAL (file://). Firebase está deshabilitado. Los datos NO se guardarán. Use un servidor HTTP para la persistencia.");
+                        setDatos(initialDataFallback);
+                        setConectado(false);
+                        setCargando(false);
+                        return;
+                    }
+
+                    // 3. MODO SERVIDOR (http:// o https://): Intentar conectar con Firebase
+                    if (!window.firebaseReady) {
+                        await new Promise(resolve => {
+                            window.addEventListener('firebaseReady', resolve, { once: true });
+                        });
+                    }
+
+                    const initSuccess = await window.firebaseInit();
+
+                    if (!initSuccess) {
+                        // 4. Fallo de conexión o inicialización de Firebase: Usar fallback
+                        console.error("FALLO al inicializar Firebase. Usando datos de solo lectura.");
+                        setDatos(initialDataFallback);
+                        setConectado(false);
+                        setCargando(false);
+                        return;
+                    }
+
+                    // 5. Conexión exitosa: Cargar y suscribirse a datos
+                    try {
+                        const docSnap = await window.firebaseDB.getDoc('datos');
+                        
+                        let dataToUse;
+
+                        if (docSnap.exists()) {
+                            dataToUse = docSnap.data();
+                            
+                            // Lógica de migración para asegurar la estructura (manteniendo solo la parte de deductValves)
+                            const updatedTrabajadores = dataToUse.trabajadores.map(t => ({
+                                ...t,
+                                deductValves: t.deductValves === undefined ? true : t.deductValves 
+                            }));
+                            
+                            dataToUse = {
+                                ...dataToUse,
+                                trabajadores: updatedTrabajadores,
+                                valvulas: dataToUse.valvulas || { stock: 5000 } 
+                            };
+
+                        } else {
+                            await window.firebaseDB.setDoc('datos', initialDataFallback);
+                            dataToUse = initialDataFallback;
+                        }
+
+                        setDatos(dataToUse);
+                        setConectado(true);
+                        setCargando(false);
+
+
+                        // Configurar listener en tiempo real
+                        window.firebaseDB.onSnapshot('datos', (doc) => {
+                            if (doc.exists()) {
+                                setDatos(doc.data());
+                                setConectado(true);
+                            } else {
+                                // Esto puede ocurrir si se borra el documento
+                                setDatos(initialDataFallback);
+                                setConectado(true); // Sigue conectado, solo no hay datos
+                            }
+                        });
+
+                    } catch (error) {
+                        console.error('Error durante la carga o suscripción de datos:', error);
+                        setDatos(initialDataFallback); // Fallback si la suscripción falla
+                        setConectado(false);
+                        setCargando(false);
+                    }
+                };
+
+                initData();
+            }, []);
+
+            // Función de actualización que usa Firebase o la memoria, según el modo
+            const actualizarDatos = async (nuevosDatos) => {
+                if (isLocalFile || !conectado) {
+                    actualizarDatosMemoria(nuevosDatos);
+                    // Mostrar una advertencia si se intenta guardar en modo offline/local
+                    if (!isLocalFile) console.warn('Intentando guardar sin conexión activa a Firebase. Guardado en memoria temporal.');
+                    return;
+                }
+                
+                try {
+                    await window.firebaseDB.setDoc('datos', nuevosDatos);
+                } catch (error) {
+                    console.error('Error al actualizar en Firebase:', error);
+                    // No usar alert(), usar el sistema de mensajes
+                }
+            };
+
+            return { datos, actualizarDatos, conectado, cargando, isLocalFile };
+        };
+
+        // Componente de Mensaje de Alerta Personalizado
+        const CustomAlert = ({ show, message, type }) => {
+            if (!show) return null;
+            let bgColor = '';
+            let borderColor = '';
+            let icon = '';
+
+            switch (type) {
+                case 'success':
+                    bgColor = 'bg-green-500';
+                    borderColor = 'border-green-700';
+                    icon = '✓';
+                    break;
+                case 'error':
+                    bgColor = 'bg-red-500';
+                    borderColor = 'border-red-700';
+                    icon = '✗';
+                    break;
+                case 'info':
+                default:
+                    bgColor = 'bg-blue-500';
+                    borderColor = 'border-blue-700';
+                    icon = 'ⓘ';
+                    break;
+            }
+
+            return (
+                <div className={`fixed top-4 right-4 text-white px-6 py-3 rounded-lg shadow-lg z-50 animate-bounce transition-all border-b-4 ${bgColor} ${borderColor}`}>
+                    <span className="font-bold mr-2">{icon}</span>
+                    {message}
+                </div>
+            );
+        };
+
+        // Componente de Modal de Confirmación
+        const ConfirmationModal = ({ show, message, onConfirm, onCancel }) => {
+            if (!show) return null;
+
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                    <div className="bg-white rounded-2xl p-8 max-w-sm w-full shadow-2xl">
+                        <h2 className="text-xl font-bold text-gray-800 mb-4">Confirmación Requerida</h2>
+                        <p className="text-gray-700 mb-6">{message}</p>
+                        <div className="flex gap-4">
+                            <button 
+                                onClick={onCancel}
+                                className="flex-1 bg-gray-300 text-gray-800 py-3 rounded-lg font-bold hover:bg-gray-400"
+                            >
+                                Cancelar
+                            </button>
+                            <button 
+                                onClick={onConfirm}
+                                className="flex-1 bg-red-600 text-white py-3 rounded-lg font-bold hover:bg-red-700"
+                            >
+                                Proceder
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+
+        function App() {
+            const { datos, actualizarDatos, conectado, cargando, isLocalFile } = useFirebaseData();
+            const [vista, setVista] = useState('admin');
+            const [trabajadorActual, setTrabajadorActual] = useState('');
+            const [marcaSeleccionada, setMarcaSeleccionada] = useState('');
+            const [cantidad, setCantidad] = useState('');
+            const [marcaVenta, setMarcaVenta] = useState('');
+            const [cantidadVenta, setCantidadVenta] = useState('');
+            const [nuevoTrabajador, setNuevoTrabajador] = useState('');
+            const [nuevaMarca, setNuevaMarca] = useState('');
+            const [mensajeAlerta, setMensajeAlerta] = useState({ show: false, message: '', type: 'info' });
+            const [fechaFiltro, setFechaFiltro] = useState(new Date().toISOString().split('T')[0]);
+            const [mostrarModalReset, setMostrarModalReset] = useState(false);
+            const [mostrarModalExcel, setMostrarModalExcel] = useState(false);
+            const [claveReset, setClaveReset] = useState('');
+            const [editandoTrabajador, setEditandoTrabajador] = useState(null);
+            const [editandoMarca, setEditandoMarca] = useState(null);
+            const [nombreEditado, setNombreEditado] = useState('');
+            const [mostrarModalEditor, setMostrarModalEditor] = useState(false);
+            const [claveEditor, setClaveEditor] = useState('');
+            const [modoEditor, setModoEditor] = useState(false);
+            const [movimientoAEditar, setMovimientoAEditar] = useState(null);
+            const [nuevaCantidadEdicion, setNuevaCantidadEdicion] = useState('');
+            const [confirmacion, setConfirmacion] = useState(null); 
+
+            // FIX: Inicializar newValveStock de forma segura
+            // Usamos un valor por defecto si datos no está disponible.
+            const [newValveStock, setNewValveStock] = useState(datos?.valvulas?.stock?.toString() || '5000'); 
+            
+            // Sincroniza newValveStock cuando datos es cargado o cambia
+            useEffect(() => {
+                if (datos && datos.valvulas && datos.valvulas.stock !== undefined) {
+                    setNewValveStock(datos.valvulas.stock.toString());
+                }
+            }, [datos]);
+
+
+            const mostrarAlerta = (message, type = 'info') => {
+                setMensajeAlerta({ show: true, message, type });
+                setTimeout(() => setMensajeAlerta({ show: false, message: '', type: 'info' }), 3000);
+            };
+
+            const calcularInventarioTotal = () => {
+                if (!datos) return {}; // Seguridad adicional
+                const inventario = {};
+                datos.marcas.forEach(marca => { inventario[marca] = 0; });
+                datos.trabajadores.forEach(trabajador => {
+                    Object.entries(trabajador.produccion || {}).forEach(([marca, cant]) => {
+                        inventario[marca] = (inventario[marca] || 0) + cant;
+                    });
+                });
+                Object.entries(datos.ventas || {}).forEach(([marca, cant]) => {
+                    inventario[marca] = (inventario[marca] || 0) - cant;
+                });
+                return inventario;
+            };
+
+            const mostrarMensajeExito = () => {
+                mostrarAlerta('Guardado exitosamente', 'success');
+            };
+
+            const resetearProduccionDiaria = () => {
+                // Si está en modo local, no requiere contraseña para resetear los datos en memoria
+                const PASSWORD = '75078248';
+                if (!isLocalFile && claveReset !== PASSWORD) {
+                    mostrarAlerta('❌ Contraseña incorrecta', 'error');
+                    return;
+                }
+
+                const nuevosTrabajadores = datos.trabajadores.map(t => ({
+                    ...t,
+                    produccion: {}
+                }));
+                
+                const registroReset = {
+                    id: Date.now(),
+                    fecha: new Date().toISOString(),
+                    tipo: 'reset',
+                    descripcion: 'Reset de producción diaria'
+                };
+
+                actualizarDatos({
+                    ...datos,
+                    trabajadores: nuevosTrabajadores,
+                    ventas: {},
+                    historial: [...(datos.historial || []), registroReset]
+                });
+                
+                setMostrarModalReset(false);
+                setClaveReset('');
+                mostrarMensajeExito();
+            };
+
+            const activarModoEditor = () => {
+                const PASSWORD = '24717288';
+                if (claveEditor !== PASSWORD) {
+                    mostrarAlerta('❌ Contraseña incorrecta', 'error');
+                    return;
+                }
+
+                setModoEditor(true);
+                setMostrarModalEditor(false);
+                setClaveEditor('');
+                setVista('editor'); 
+                mostrarMensajeExito();
+            };
+
+            const editarMovimiento = () => {
+                if (!movimientoAEditar || !nuevaCantidadEdicion || isNaN(parseInt(nuevaCantidadEdicion))) {
+                    mostrarAlerta('❌ Datos de edición incompletos o inválidos.', 'error');
+                    return;
+                }
+
+                const nuevaCantidad = parseInt(nuevaCantidadEdicion);
+                const cantidadOriginal = movimientoAEditar.cantidad;
+                const diferencia = nuevaCantidad - cantidadOriginal;
+                const historialBase = datos.historial || [];
+
+                let nuevosTrabajadores = [...datos.trabajadores];
+                let nuevasVentas = { ...datos.ventas };
+                let nuevoStockValvulas = datos.valvulas.stock; 
+                
+                const nuevoHistorial = historialBase.map(item => {
+                    if (item.id === movimientoAEditar.id) {
+                        return { ...item, cantidad: nuevaCantidad, editado: true };
+                    }
+                    return item;
+                });
+
+                if (movimientoAEditar.tipo === 'produccion') {
+                    const trabajador = nuevosTrabajadores.find(t => t.nombre === movimientoAEditar.trabajador);
+                    if (trabajador) {
+                        if (movimientoAEditar.deductValves) { 
+                            // Si se restó originalmente, el ajuste es la diferencia
+                            nuevoStockValvulas -= diferencia; 
+                        }
+
+                        trabajador.produccion = {
+                            ...(trabajador.produccion || {}),
+                            [movimientoAEditar.marca]: (trabajador.produccion[movimientoAEditar.marca] || 0) + diferencia
+                        };
+                    }
+                } else if (movimientoAEditar.tipo === 'venta') {
+                    nuevasVentas = {
+                        ...nuevasVentas,
+                        [movimientoAEditar.marca]: (nuevasVentas[movimientoAEditar.marca] || 0) + diferencia
+                    };
+                }
+
+                const registroEdicion = {
+                    id: Date.now(),
+                    fecha: new Date().toISOString(),
+                    tipo: 'edicion',
+                    descripcion: `Edición de ${movimientoAEditar.tipo} para ${movimientoAEditar.marca} por ${diferencia} bolsas. ID Original: ${movimientoAEditar.id}`,
+                    movimientoOriginal: {
+                        ...movimientoAEditar,
+                        cantidad: cantidadOriginal
+                    },
+                    nuevaCantidad: nuevaCantidad
+                };
+
+                actualizarDatos({
+                    ...datos,
+                    trabajadores: nuevosTrabajadores,
+                    ventas: nuevasVentas,
+                    valvulas: { stock: nuevoStockValvulas }, 
+                    historial: [...nuevoHistorial, registroEdicion]
+                });
+
+                setMovimientoAEditar(null);
+                setNuevaCantidadEdicion('');
+                mostrarMensajeExito();
+            };
+
+            const exportarAExcel = () => {
+                const wb = XLSX.utils.book_new();
+                const inventarioTotal = calcularInventarioTotal();
+
+                // HOJA 1: INVENTARIO ACTUAL
+                const wsInventario = [];
+                wsInventario.push(['INVENTARIO ACTUAL']);
+                wsInventario.push(['Marca', 'Cantidad Disponible']);
+                datos.marcas.forEach(marca => {
+                    wsInventario.push([marca, inventarioTotal[marca] || 0]);
+                });
+                wsInventario.push(['STOCK DE VÁLVULAS', datos.valvulas.stock]); 
+                wsInventario.push([]);
+                wsInventario.push(['TOTAL BOLSAS:', `=SUM(B3:B${2 + datos.marcas.length})`]);
+
+                const ws1 = XLSX.utils.aoa_to_sheet(wsInventario);
+                ws1['!cols'] = [{wch: 20}, {wch: 20}];
+                XLSX.utils.book_append_sheet(wb, ws1, 'Inventario Actual');
+
+                // HOJA 2: PRODUCCIÓN POR TRABAJADOR
+                const wsProduccion = [];
+                wsProduccion.push(['PRODUCCIÓN POR TRABAJADOR']);
+                wsProduccion.push(['Trabajador', 'Marca', 'Cantidad', 'Resta Válvulas (Config)']); 
+                datos.trabajadores.forEach(trabajador => {
+                    Object.entries(trabajador.produccion || {}).forEach(([marca, cant]) => {
+                        wsProduccion.push([trabajador.nombre, marca, cant, trabajador.deductValves ? 'SI' : 'NO']);
+                    });
+                });
+                wsProduccion.push([]);
+                wsProduccion.push(['TOTAL PRODUCIDO:', '', `=SUM(C3:C${2 + wsProduccion.length - 4})`]);
+
+                const ws2 = XLSX.utils.aoa_to_sheet(wsProduccion);
+                ws2['!cols'] = [{wch: 20}, {wch: 20}, {wch: 15}, {wch: 20}]; 
+                XLSX.utils.book_append_sheet(wb, ws2, 'Producción');
+                
+                // HOJA 3: VENTAS
+                const wsVentas = [];
+                wsVentas.push(['VENTAS DEL DÍA']);
+                wsVentas.push(['Marca', 'Cantidad Vendida']);
+                Object.entries(datos.ventas || {}).forEach(([marca, cant]) => {
+                    wsVentas.push([marca, cant]);
+                });
+                wsVentas.push([]);
+                wsVentas.push(['TOTAL VENDIDO:', `=SUM(B3:B${2 + Object.keys(datos.ventas || {}).length})`]);
+
+                const ws3 = XLSX.utils.aoa_to_sheet(wsVentas);
+                ws3['!cols'] = [{wch: 20}, {wch: 20}];
+                XLSX.utils.book_append_sheet(wb, ws3, 'Ventas');
+
+                // HOJA 4: HISTORIAL COMPLETO
+                const wsHistorial = [];
+                wsHistorial.push(['HISTORIAL DE MOVIMIENTOS']);
+                wsHistorial.push(['Fecha', 'Tipo', 'Trabajador', 'Marca', 'Cantidad', 'Resta Válvulas (Mov)', 'ID', 'Editado']); 
+                (datos.historial || []).forEach(item => {
+                    const fecha = new Date(item.fecha).toLocaleString('es-ES');
+                    const tipo = item.tipo === 'produccion' ? 'Producción' : item.tipo === 'venta' ? 'Venta' : item.tipo === 'edicion' ? 'Edición' : 'Reset';
+                    wsHistorial.push([
+                        fecha,
+                        tipo,
+                        item.trabajador || '-',
+                        item.marca || '-',
+                        item.cantidad || '-',
+                        item.deductValves ? 'SI' : 'NO', 
+                        item.id || '-',
+                        item.editado ? 'SI' : 'NO'
+                    ]);
+                });
+
+                const ws4 = XLSX.utils.aoa_to_sheet(wsHistorial);
+                ws4['!cols'] = [{wch: 20}, {wch: 15}, {wch: 20}, {wch: 20}, {wch: 15}, {wch: 25}, {wch: 15}, {wch: 10}];
+                XLSX.utils.book_append_sheet(wb, ws4, 'Historial');
+
+                XLSX.writeFile(wb, `Inventario_${new Date().toISOString().split('T')[0]}.xlsx`);
+                mostrarMensajeExito();
+            };
+
+            const agregarTrabajador = () => {
+                const nombre = nuevoTrabajador.trim();
+                if (nombre && !datos.trabajadores.find(t => t.nombre === nombre)) {
+                    actualizarDatos({
+                        ...datos,
+                        // NUEVO: Se añade el campo deductValves: true por defecto al nuevo trabajador
+                        trabajadores: [...datos.trabajadores, { nombre: nombre, produccion: {}, deductValves: true }] 
+                    });
+                    setNuevoTrabajador('');
+                    mostrarMensajeExito();
+                } else if (datos.trabajadores.find(t => t.nombre === nombre)) {
+                    mostrarAlerta('El trabajador ya existe.', 'error');
+                }
+            };
+
+            const eliminarTrabajador = (nombre) => {
+                setConfirmacion({
+                    show: true,
+                    message: `¿Estás seguro de que quieres eliminar a ${nombre}? Se perderá toda su información de producción.`,
+                    onConfirm: () => {
+                        actualizarDatos({
+                            ...datos,
+                            trabajadores: datos.trabajadores.filter(t => t.nombre !== nombre)
+                        });
+                        mostrarMensajeExito();
+                        setConfirmacion(null);
+                    },
+                    onCancel: () => setConfirmacion(null)
+                });
+            };
+
+            const editarTrabajador = (nombreViejo, nombreNuevo) => {
+                if (nombreNuevo.trim() && nombreNuevo !== nombreViejo) {
+                    const nuevosTrabajadores = datos.trabajadores.map(t => 
+                        t.nombre === nombreViejo ? { ...t, nombre: nombreNuevo } : t
+                    );
+                    actualizarDatos({
+                        ...datos,
+                        trabajadores: nuevosTrabajadores
+                    });
+                    setEditandoTrabajador(null);
+                    setNombreEditado('');
+                    mostrarMensajeExito();
+                }
+            };
+
+            const agregarMarca = () => {
+                const marca = nuevaMarca.trim();
+                if (marca && !datos.marcas.includes(marca)) {
+                    actualizarDatos({
+                        ...datos,
+                        marcas: [...datos.marcas, marca]
+                    });
+                    setNuevaMarca('');
+                    mostrarMensajeExito();
+                } else if (datos.marcas.includes(marca)) {
+                    mostrarAlerta('La marca ya existe.', 'error');
+                }
+            };
+
+            const eliminarMarca = (marca) => {
+                setConfirmacion({
+                    show: true,
+                    message: `¿Estás seguro de que quieres eliminar la marca ${marca}? Se perderá toda su información.`,
+                    onConfirm: () => {
+                        actualizarDatos({
+                            ...datos,
+                            marcas: datos.marcas.filter(m => m !== marca)
+                        });
+                        mostrarMensajeExito();
+                        setConfirmacion(null);
+                    },
+                    onCancel: () => setConfirmacion(null)
+                });
+            };
+
+            const editarMarca = (marcaVieja, marcaNueva) => {
+                if (marcaNueva.trim() && marcaNueva !== marcaVieja) {
+                    const nuevasMarcas = datos.marcas.map(m => m === marcaVieja ? marcaNueva : m);
+                    actualizarDatos({
+                        ...datos,
+                        marcas: nuevasMarcas
+                    });
+                    setEditandoMarca(null);
+                    setNombreEditado('');
+                    mostrarMensajeExito();
+                }
+            };
+
+            const agregarProduccion = (trabajador, marca, cant) => {
+                if (trabajador && marca && cant) {
+                    const cantidadInt = parseInt(cant);
+                    let deductionApplied = false;
+                    let nuevoStockValvulas = datos.valvulas.stock; 
+                    let mensajeNotificacion = `Producción de ${trabajador} registrada con éxito.`;
+
+                    const nuevosTrabajadores = datos.trabajadores.map(t => {
+                        if (t.nombre === trabajador) {
+                            if (t.deductValves) { 
+                                deductionApplied = true;
+                                nuevoStockValvulas -= cantidadInt; 
+                                mensajeNotificacion += ` Se dedujeron ${cantidadInt} válvulas.`;
+                            } else {
+                                mensajeNotificacion += ' No se dedujeron válvulas (función desactivada).';
+                            }
+
+                            return {
+                                ...t,
+                                produccion: {
+                                    ...(t.produccion || {}),
+                                    [marca]: ((t.produccion || {})[marca] || 0) + cantidadInt
+                                }
+                            };
+                        }
+                        return t;
+                    });
+                    
+                    const nuevoHistorial = [...(datos.historial || []), {
+                        id: Date.now(),
+                        fecha: new Date().toISOString(),
+                        tipo: 'produccion',
+                        trabajador: trabajador,
+                        marca: marca,
+                        cantidad: cantidadInt,
+                        deductValves: deductionApplied, 
+                        editado: false
+                    }];
+
+                    actualizarDatos({
+                        ...datos,
+                        trabajadores: nuevosTrabajadores,
+                        valvulas: { stock: nuevoStockValvulas }, 
+                        historial: nuevoHistorial
+                    });
+
+                    setCantidad('');
+                    mostrarAlerta(mensajeNotificacion, 'success');
+                }
+            };
+
+            const registrarVenta = () => {
+                if (marcaVenta && cantidadVenta) {
+                    const inventarioTotal = calcularInventarioTotal();
+                    const stockDisponible = inventarioTotal[marcaVenta] || 0;
+                    const cantidadAVender = parseInt(cantidadVenta);
+                    
+                    if (stockDisponible < cantidadAVender) {
+                        mostrarAlerta(
+                            `STOCK INSUFICIENTE. Stock disponible de ${marcaVenta}: ${stockDisponible} bolsas. Faltan ${cantidadAVender - stockDisponible}.`,
+                            'error'
+                        );
+                        return;
+                    }
+                    
+                    const nuevasVentas = {
+                        ...(datos.ventas || {}),
+                        [marcaVenta]: ((datos.ventas || {})[marcaVenta] || 0) + cantidadAVender
+                    };
+                    const nuevoHistorial = [...(datos.historial || []), {
+                        id: Date.now(),
+                        fecha: new Date().toISOString(),
+                        tipo: 'venta',
+                        marca: marcaVenta,
+                        cantidad: cantidadAVender,
+                        deductValves: false, 
+                        editado: false
+                    }];
+                    actualizarDatos({
+                        ...datos,
+                        ventas: nuevasVentas,
+                        historial: nuevoHistorial
+                    });
+                    setCantidadVenta('');
+                    setMarcaVenta('');
+                    mostrarAlerta('Venta registrada con éxito.', 'success');
+                }
+            };
+
+            const filtrarHistorialPorFecha = () => {
+                const historialBase = (datos.historial || []).filter(item => item.tipo !== 'edicion');
+                if (!fechaFiltro) return historialBase;
+                return historialBase.filter(item => {
+                    const fechaItem = new Date(item.fecha).toISOString().split('T')[0];
+                    return fechaItem === fechaFiltro;
+                });
+            };
+
+            const toggleDeductValves = (nombre) => {
+                const nuevosTrabajadores = datos.trabajadores.map(t =>
+                    t.nombre === nombre ? { ...t, deductValves: !t.deductValves } : t
+                );
+                actualizarDatos({
+                    ...datos,
+                    trabajadores: nuevosTrabajadores
+                });
+                mostrarAlerta(`Configuración de ${nombre} actualizada.`, 'info');
+            };
+
+            const updateValveStock = () => {
+                const stockInt = parseInt(newValveStock);
+                if (isNaN(stockInt) || stockInt < 0) {
+                    mostrarAlerta('Ingrese una cantidad válida para el stock de válvulas.', 'error');
+                    return;
+                }
+
+                actualizarDatos({
+                    ...datos,
+                    valvulas: { stock: stockInt }
+                });
+                mostrarAlerta(`Stock de válvulas actualizado a ${stockInt.toLocaleString()}.`, 'success');
+            };
+
+
+            const inventarioTotal = datos ? calcularInventarioTotal() : {};
+            const totalProducido = datos ? Object.values(inventarioTotal).reduce((sum, val) => {
+                const venta = datos.ventas[datos.marcas.find(m => inventarioTotal[m] === val)] || 0;
+                return sum + Math.max(0, val + venta);
+            }, 0) : 0;
+            const totalVendido = datos ? Object.values(datos.ventas || {}).reduce((a, b) => a + b, 0) : 0;
+
+            const formatearFecha = (fecha) => {
+                const d = new Date(fecha);
+                return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+            };
+
+            if (cargando) {
+                return (
+                    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center">
+                        <div className="text-center">
+                            <div className="animate-spin rounded-full h-20 w-20 border-b-4 border-blue-600 mx-auto mb-4"></div>
+                            <p className="text-2xl font-bold text-gray-700">Cargando datos...</p>
+                            {isLocalFile && <p className="text-sm text-gray-500 mt-2">(Modo local detectado, cargando fallback.)</p>}
+                        </div>
+                    </div>
+                );
+            }
+
+            if (!datos) {
+                // Este estado solo se alcanza si NO es local y Firebase falló sin dar datos
+                return (
+                    <div className="min-h-screen bg-red-50 flex items-center justify-center p-4">
+                        <div className="bg-white p-8 rounded-lg shadow-lg max-w-md">
+                            <h2 className="text-2xl font-bold text-red-600 mb-4">❌ Error Crítico de Conexión</h2>
+                            <p className="text-gray-700 mb-4">No se pudo obtener datos de Firebase. Por favor, asegúrate de que tienes conexión a internet.</p>
+                            <button onClick={() => window.location.reload()} className="w-full bg-blue-600 text-white py-2 rounded-lg">
+                                Reintentar
+                            </button>
+                        </div>
+                    </div>
+                );
+            }
+
+            // VISTA TRABAJADOR
+            if (vista === 'trabajador') {
+                const trabajadorData = datos.trabajadores.find(t => t.nombre === trabajadorActual);
+                
+                return (
+                    <div className="min-h-screen bg-gradient-to-br from-green-50 to-emerald-100 p-4">
+                        <CustomAlert {...mensajeAlerta} />
+                        <div className="max-w-2xl mx-auto">
+                            <div className="bg-white rounded-2xl shadow-xl p-6 mb-4">
+                                <div className="flex items-center justify-between mb-4">
+                                    <h1 className="text-2xl font-bold text-gray-800">📝 Registro de Producción</h1>
+                                    <div className={`flex items-center gap-2 ${conectado ? 'text-green-600' : 'text-red-600'}`}>
+                                        <div className="w-3 h-3 rounded-full bg-current animate-pulse"></div>
+                                        <span className="text-sm font-semibold">{conectado ? 'Online' : (isLocalFile ? 'LOCAL OFFLINE' : 'Offline')}</span>
+                                    </div>
+                                </div>
+                                {/* MENSAJE DE ADVERTENCIA PARA MODO LOCAL */}
+                                {isLocalFile && (
+                                    <div className="bg-red-100 border-l-4 border-red-500 text-red-700 p-4 mb-4 rounded-lg">
+                                        <p className="font-bold">⚠️ ADVERTENCIA: Modo Local Activo</p>
+                                        <p className="text-sm">Los cambios **NO** se guardarán permanentemente. Usa un servidor web (http://) para guardar en Firebase.</p>
+                                    </div>
+                                )}
+                                {!trabajadorActual ? (
+                                    <div>
+                                        <p className="text-gray-600 mb-4 text-lg">Selecciona tu nombre:</p>
+                                        <div className="grid gap-3">
+                                            {datos.trabajadores.map(t => (
+                                                <button
+                                                    key={t.nombre}
+                                                    onClick={() => setTrabajadorActual(t.nombre)}
+                                                    className="bg-blue-600 text-white py-4 px-6 rounded-xl font-bold hover:bg-blue-700 transition-all text-lg shadow-lg"
+                                                >
+                                                    👤 {t.nombre}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div>
+                                        <div className="flex justify-between items-center mb-6 bg-blue-50 p-4 rounded-lg">
+                                            <h2 className="text-xl font-bold text-blue-800">👋 Hola, {trabajadorActual}</h2>
+                                            <button onClick={() => setTrabajadorActual('')} className="text-blue-600 hover:text-blue-800 font-semibold text-sm">
+                                                Cambiar
+                                            </button>
+                                        </div>
+                                        {trabajadorData && (
+                                            <div className="bg-yellow-50 p-3 rounded-lg border-l-4 border-yellow-500 mb-4">
+                                                <p className="text-sm font-semibold text-yellow-800">Control de Válvulas: <span className={`font-bold ${trabajadorData.deductValves ? 'text-emerald-600' : 'text-red-600'}`}>{trabajadorData.deductValves ? 'ACTIVADO (Se descontarán válvulas)' : 'DESACTIVADO (No se descontarán válvulas)'}</span></p>
+                                            </div>
+                                        )}
+                                        <div className="space-y-4">
+                                            <div>
+                                                <label className="block text-sm font-bold text-gray-700 mb-2">Marca de agua</label>
+                                                <select 
+                                                    value={marcaSeleccionada}
+                                                    onChange={(e) => setMarcaSeleccionada(e.target.value)}
+                                                    className="w-full p-4 border-2 border-gray-300 rounded-xl focus:border-blue-500 focus:outline-none text-lg"
+                                                >
+                                                    <option value="">-- Seleccionar marca --</option>
+                                                    {datos.marcas.map(m => (
+                                                        <option key={m} value={m}>{m}</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="block text-sm font-bold text-gray-700 mb-2">Cantidad de bolsas</label>
+                                                <input 
+                                                    type="number"
+                                                    value={cantidad}
+                                                    onChange={(e) => setCantidad(e.target.value)}
+                                                    placeholder="Ejemplo: 500"
+                                                    className="w-full p-4 border-2 border-gray-300 rounded-xl focus:border-blue-500 focus:outline-none text-lg"
+                                                />
+                                            </div>
+                                            <button 
+                                                onClick={() => {
+                                                    agregarProduccion(trabajadorActual, marcaSeleccionada, cantidad);
+                                                    setMarcaSeleccionada('');
+                                                }}
+                                                disabled={!marcaSeleccionada || !cantidad || parseInt(cantidad) <= 0}
+                                                className="w-full bg-green-600 text-white py-4 rounded-xl font-bold hover:bg-green-700 transition-all text-lg shadow-lg disabled:bg-gray-400"
+                                            >
+                                                ✓ Registrar Producción
+                                            </button>
+                                        </div>
+                                        <div className="mt-6 pt-6 border-t-2">
+                                            <h3 className="font-bold text-gray-800 mb-3 text-lg">📊 Tu producción de hoy:</h3>
+                                            <div className="space-y-2">
+                                                {Object.entries(trabajadorData?.produccion || {}).map(([marca, cant]) => (
+                                                    <div key={marca} className="flex justify-between bg-gradient-to-r from-blue-50 to-indigo-50 p-4 rounded-lg border-l-4 border-blue-500">
+                                                        <span className="font-semibold">{marca}</span>
+                                                        <span className="font-bold text-blue-700 text-lg">{cant} bolsas</span>
+                                                    </div>
+                                                ))}
+                                                {Object.keys(trabajadorData?.produccion || {}).length === 0 && (
+                                                    <p className="text-gray-500 text-center py-4">Aún no has registrado producción</p>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+                                <button onClick={() => setVista('admin')} className="mt-6 w-full bg-gray-600 text-white py-3 rounded-xl font-bold hover:bg-gray-700 shadow-lg">
+                                    🏠 Volver al Panel
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                );
+            }
+
+            // VISTA CONFIGURACIÓN (Añadido control de válvulas por trabajador)
+            if (vista === 'configuracion') {
+                const stockValvulas = datos.valvulas.stock.toLocaleString();
+
+                return (
+                    <div className="min-h-screen bg-gradient-to-br from-purple-50 to-pink-100 p-4">
+                        <CustomAlert {...mensajeAlerta} />
+                        <ConfirmationModal 
+                            show={confirmacion && confirmacion.message}
+                            message={confirmacion?.message}
+                            onConfirm={confirmacion?.onConfirm}
+                            onCancel={() => setConfirmacion(null)}
+                        />
+                        <div className="max-w-4xl mx-auto">
+                            <div className="bg-white rounded-2xl shadow-xl p-6 mb-6">
+                                <h1 className="text-3xl font-bold text-gray-800">⚙️ Configuración y Administración</h1>
+                            </div>
+                            
+                            {/* NUEVO: PANEL DE GESTIÓN DE VÁLVULAS */}
+                            <div className="bg-white rounded-xl shadow-lg p-6 mb-6 border-l-4 border-emerald-500">
+                                <h2 className="text-xl font-bold text-emerald-700 mb-4">⚙️ Stock Global de Válvulas</h2>
+                                <div className="flex justify-between items-center mb-4">
+                                    <p className="text-lg font-medium text-gray-600">Stock Actual:</p>
+                                    <p className="text-4xl font-extrabold text-emerald-600">{stockValvulas}</p>
+                                </div>
+                                <div className="mt-4 pt-4 border-t">
+                                    <h3 className="text-lg font-semibold mb-2">Ajuste Manual de Stock</h3>
+                                    <div className="flex gap-2">
+                                        <input
+                                            type="number"
+                                            value={newValveStock}
+                                            onChange={(e) => setNewValveStock(e.target.value)}
+                                            placeholder="Nuevo stock total (ej: 10000)"
+                                            className="flex-1 p-3 border-2 border-gray-300 rounded-lg"
+                                        />
+                                        <button onClick={updateValveStock} className="bg-emerald-600 text-white px-6 rounded-lg font-bold hover:bg-emerald-700">
+                                            Actualizar Stock
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                            {/* FIN: PANEL DE GESTIÓN DE VÁLVULAS */}
+
+
+                            <div className="grid md:grid-cols-2 gap-6">
+                                <div className="bg-white rounded-xl shadow-lg p-6">
+                                    <h2 className="text-xl font-bold text-gray-800 mb-4">👥 Trabajadores y Control de Válvulas</h2>
+                                    <p className="text-sm text-gray-500 mb-4">Controla si la producción de cada trabajador resta stock de válvulas automáticamente.</p>
+                                    <div className="flex gap-2 mb-6">
+                                        <input 
+                                            type="text"
+                                            value={nuevoTrabajador}
+                                            onChange={(e) => setNuevoTrabajador(e.target.value)}
+                                            placeholder="Nombre completo"
+                                            className="flex-1 p-3 border-2 border-gray-300 rounded-lg"
+                                            onKeyPress={(e) => e.key === 'Enter' && agregarTrabajador()}
+                                        />
+                                        <button onClick={agregarTrabajador} className="bg-green-600 text-white px-6 rounded-lg font-bold hover:bg-green-700">
+                                            + Agregar
+                                        </button>
+                                    </div>
+                                    <div className="space-y-3">
+                                        {datos.trabajadores.map(t => (
+                                            <div key={t.nombre} className="bg-gray-50 p-4 rounded-lg border-l-4 border-green-500">
+                                                {editandoTrabajador === t.nombre ? (
+                                                    <div className="flex gap-2">
+                                                        <input
+                                                            type="text"
+                                                            value={nombreEditado}
+                                                            onChange={(e) => setNombreEditado(e.target.value)}
+                                                            className="flex-1 p-2 border-2 border-blue-400 rounded"
+                                                            autoFocus
+                                                            onKeyPress={(e) => e.key === 'Enter' && editarTrabajador(t.nombre, nombreEditado)}
+                                                        />
+                                                        <button
+                                                            onClick={() => editarTrabajador(t.nombre, nombreEditado)}
+                                                            className="bg-blue-600 text-white px-3 rounded hover:bg-blue-700"
+                                                        >
+                                                            ✓
+                                                        </button>
+                                                        <button
+                                                            onClick={() => {
+                                                                setEditandoTrabajador(null);
+                                                                setNombreEditado('');
+                                                            }}
+                                                            className="bg-gray-400 text-white px-3 rounded hover:bg-gray-500"
+                                                        >
+                                                            ✗
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                    <div className="flex justify-between items-center">
+                                                        <div className="flex flex-col">
+                                                            <span className="font-semibold">{t.nombre}</span>
+                                                            {/* NUEVO: Indicador de deducción */}
+                                                            <span className={`text-xs font-bold ${t.deductValves ? 'text-emerald-500' : 'text-red-500'}`}>
+                                                                DEDUCCIÓN DE VÁLVULAS: {t.deductValves ? 'ACTIVA' : 'INACTIVA'}
+                                                            </span>
+                                                        </div>
+
+                                                        <div className="flex items-center gap-2">
+                                                            {/* NUEVO: Toggle de control */}
+                                                            <label className="relative inline-block w-12 h-6">
+                                                                <input type="checkbox" checked={t.deductValves} onChange={() => toggleDeductValves(t.nombre)} className="toggle-checkbox" />
+                                                                <span className="toggle-label"></span>
+                                                            </label>
+
+                                                            <button
+                                                                onClick={() => {
+                                                                    setEditandoTrabajador(t.nombre);
+                                                                    setNombreEditado(t.nombre);
+                                                                }}
+                                                                className="bg-blue-500 text-white px-3 py-1 rounded text-sm hover:bg-blue-600"
+                                                            >
+                                                                ✏️
+                                                            </button>
+                                                            <button
+                                                                onClick={() => eliminarTrabajador(t.nombre)}
+                                                                className="bg-red-500 text-white px-3 py-1 rounded text-sm hover:bg-red-600"
+                                                            >
+                                                                🗑️
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                                <div className="bg-white rounded-xl shadow-lg p-6">
+                                    <h2 className="text-xl font-bold text-gray-800 mb-4">💧 Marcas</h2>
+                                    <div className="flex gap-2 mb-6">
+                                        <input 
+                                            type="text"
+                                            value={nuevaMarca}
+                                            onChange={(e) => setNuevaMarca(e.target.value)}
+                                            placeholder="Nueva marca"
+                                            className="flex-1 p-3 border-2 border-gray-300 rounded-lg"
+                                            onKeyPress={(e) => e.key === 'Enter' && agregarMarca()}
+                                        />
+                                        <button onClick={agregarMarca} className="bg-blue-600 text-white px-6 rounded-lg font-bold hover:bg-blue-700">
+                                            + Agregar
+                                        </button>
+                                    </div>
+                                    <div className="grid gap-2">
+                                        {datos.marcas.map(m => (
+                                            <div key={m} className="bg-gradient-to-br from-blue-50 to-indigo-50 p-3 rounded-lg border-2 border-blue-200">
+                                                {editandoMarca === m ? (
+                                                    <div className="flex gap-2">
+                                                        <input
+                                                            type="text"
+                                                            value={nombreEditado}
+                                                            onChange={(e) => setNombreEditado(e.target.value)}
+                                                            className="flex-1 p-2 border-2 border-blue-400 rounded"
+                                                            autoFocus
+                                                            onKeyPress={(e) => e.key === 'Enter' && editarMarca(m, nombreEditado)}
+                                                        />
+                                                        <button
+                                                            onClick={() => editarMarca(m, nombreEditado)}
+                                                            className="bg-blue-600 text-white px-3 rounded hover:bg-blue-700"
+                                                        >
+                                                            ✓
+                                                        </button>
+                                                        <button
+                                                            onClick={() => {
+                                                                setEditandoMarca(null);
+                                                                setNombreEditado('');
+                                                            }}
+                                                            className="bg-gray-400 text-white px-3 rounded hover:bg-gray-500"
+                                                        >
+                                                            ✗
+                                                        </button>
+                                                    </div>
+                                                ) : (
+                                                    <div className="flex justify-between items-center">
+                                                        <span className="font-semibold text-blue-800">{m}</span>
+                                                        <div className="flex gap-2">
+                                                            <button
+                                                                onClick={() => {
+                                                                    setEditandoMarca(m);
+                                                                    setNombreEditado(m);
+                                                                }}
+                                                                className="bg-blue-500 text-white px-2 py-1 rounded text-xs hover:bg-blue-600"
+                                                            >
+                                                                ✏️
+                                                            </button>
+                                                            <button
+                                                                onClick={() => eliminarMarca(m)}
+                                                                className="bg-red-500 text-white px-2 py-1 rounded text-xs hover:bg-red-600"
+                                                            >
+                                                                🗑️
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+                            <button onClick={() => setVista('admin')} className="mt-6 w-full bg-gray-600 text-white py-3 rounded-xl font-bold hover:bg-gray-700">
+                                🏠 Volver
+                            </button>
+                        </div>
+                    </div>
+                );
+            }
+
+            // VISTA CALENDARIO (Sin cambios funcionales)
+            if (vista === 'calendario') {
+                const historialFiltrado = filtrarHistorialPorFecha();
+                const produccionDelDia = historialFiltrado.filter(h => h.tipo === 'produccion');
+                const ventasDelDia = historialFiltrado.filter(h => h.tipo === 'venta');
+                
+                return (
+                    <div className="min-h-screen bg-gradient-to-br from-orange-50 to-yellow-100 p-4">
+                        <CustomAlert {...mensajeAlerta} />
+                        <div className="max-w-6xl mx-auto">
+                            <div className="bg-white rounded-2xl shadow-xl p-6 mb-6">
+                                <h1 className="text-3xl font-bold text-gray-800 mb-4">📅 Historial por Fecha</h1>
+                                <div className="flex flex-col md:flex-row gap-4 items-center">
+                                    <label className="font-semibold text-gray-700">Seleccionar fecha:</label>
+                                    <input 
+                                        type="date"
+                                        value={fechaFiltro}
+                                        onChange={(e) => setFechaFiltro(e.target.value)}
+                                        max={new Date().toISOString().split('T')[0]}
+                                        className="p-3 border-2 border-gray-300 rounded-lg text-lg font-medium"
+                                    />
+                                    <button onClick={() => setVista('admin')} className="md:ml-auto bg-gray-600 text-white px-6 py-3 rounded-lg font-bold hover:bg-gray-700">
+                                        🏠 Volver
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="grid md:grid-cols-2 gap-6 mb-6">
+                                <div className="bg-white rounded-xl shadow-lg p-6">
+                                    <h2 className="text-xl font-bold text-green-700 mb-4">✓ Producción del día</h2>
+                                    {produccionDelDia.length > 0 ? (
+                                        <div className="space-y-2">
+                                            {produccionDelDia.map((item, idx) => (
+                                                <div key={idx} className="bg-green-50 p-4 rounded-lg border-l-4 border-green-500">
+                                                    <p className="font-bold">{item.trabajador} - {item.marca} {item.editado && <span className="text-xs text-yellow-600">(EDITADO)</span>}</p>
+                                                    <p className="text-2xl font-bold text-green-700">{item.cantidad} bolsas</p>
+                                                    <p className="text-sm text-gray-500">{formatearFecha(item.fecha)}</p>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : (
+                                        <p className="text-gray-500 text-center py-8">No hay producción registrada este día</p>
+                                    )}
+                                </div>
+
+                                <div className="bg-white rounded-xl shadow-lg p-6">
+                                    <h2 className="text-xl font-bold text-red-700 mb-4">✗ Ventas del día</h2>
+                                    {ventasDelDia.length > 0 ? (
+                                        <div className="space-y-2">
+                                            {ventasDelDia.map((item, idx) => (
+                                                <div key={idx} className="bg-red-50 p-4 rounded-lg border-l-4 border-red-500">
+                                                    <p className="font-bold">{item.marca} {item.editado && <span className="text-xs text-yellow-600">(EDITADO)</span>}</p>
+                                                    <p className="text-2xl font-bold text-red-700">{item.cantidad} bolsas</p>
+                                                    <p className="text-sm text-gray-500">{formatearFecha(item.fecha)}</p>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    ) : (
+                                        <p className="text-gray-500 text-center py-8">No hay ventas registradas este día</p>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="bg-white rounded-xl shadow-lg p-6">
+                                <h2 className="text-xl font-bold text-gray-800 mb-4">Resumen del día</h2>
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                                    <div className="bg-blue-50 p-4 rounded-lg text-center">
+                                        <p className="text-sm text-gray-600">Total Producido</p>
+                                        <p className="text-3xl font-bold text-blue-700">
+                                            {produccionDelDia.reduce((sum, item) => sum + item.cantidad, 0)}
+                                        </p>
+                                    </div>
+                                    <div className="bg-red-50 p-4 rounded-lg text-center">
+                                        <p className="text-sm text-gray-600">Total Vendido</p>
+                                        <p className="text-3xl font-bold text-red-700">
+                                            {ventasDelDia.reduce((sum, item) => sum + item.cantidad, 0)}
+                                        </p>
+                                    </div>
+                                    <div className="bg-green-50 p-4 rounded-lg text-center">
+                                        <p className="text-sm text-gray-600">Registros</p>
+                                        <p className="text-3xl font-bold text-green-700">{historialFiltrado.length}</p>
+                                    </div>
+                                    <div className="bg-yellow-50 p-4 rounded-lg text-center">
+                                        <p className="text-sm text-gray-600">Trabajadores</p>
+                                        <p className="text-3xl font-bold text-yellow-700">
+                                            {new Set(produccionDelDia.map(p => p.trabajador)).size}
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                );
+            }
+            
+            // VISTA EDITOR
+            if (vista === 'editor') {
+                const movimientosEditables = (datos.historial || [])
+                    .filter(item => (item.tipo === 'produccion' || item.tipo === 'venta'))
+                    .slice().reverse();
+                
+                return (
+                    <div className="min-h-screen bg-gradient-to-br from-yellow-50 to-orange-100 p-4">
+                        <CustomAlert {...mensajeAlerta} />
+                        <div className="max-w-4xl mx-auto">
+                            <div className="bg-white rounded-2xl shadow-xl p-6 mb-6">
+                                <div className="flex justify-between items-center">
+                                    <h1 className="text-3xl font-bold text-orange-700">✏️ Modo Editor Activo</h1>
+                                    <button 
+                                        onClick={() => {
+                                            setModoEditor(false);
+                                            setVista('admin');
+                                            setMovimientoAEditar(null);
+                                            setNuevaCantidadEdicion('');
+                                        }} 
+                                        className="bg-red-500 text-white px-4 py-2 rounded-lg font-bold hover:bg-red-600 transition-colors"
+                                    >
+                                        ❌ Salir del Modo Editor
+                                    </button>
+                                </div>
+                                <p className="text-gray-600 mt-2">Selecciona un movimiento de producción o venta para corregir su cantidad. (Modifica inventario y stock de válvulas si aplica)</p>
+                            </div>
+
+                            {movimientoAEditar ? (
+                                <div className="bg-white rounded-xl shadow-lg p-6 mb-6 border-l-4 border-orange-500">
+                                    <h2 className="text-xl font-bold text-gray-800 mb-4">Modificar Movimiento (ID: {movimientoAEditar.id})</h2>
+                                    <div className="space-y-3">
+                                        <p><strong>Tipo:</strong> <span className={`font-semibold ${movimientoAEditar.tipo === 'produccion' ? 'text-green-600' : 'text-red-600'}`}>{movimientoAEditar.tipo.toUpperCase()}</span></p>
+                                        <p><strong>Marca:</strong> {movimientoAEditar.marca}</p>
+                                        {movimientoAEditar.trabajador && <p><strong>Trabajador:</strong> {movimientoAEditar.trabajador}</p>}
+                                        {movimientoAEditar.tipo === 'produccion' && (
+                                            <p><strong>Afecta Válvulas:</strong> <span className={`font-semibold ${movimientoAEditar.deductValves ? 'text-emerald-600' : 'text-red-600'}`}>{movimientoAEditar.deductValves ? 'SI' : 'NO'}</span></p>
+                                        )}
+                                        <p><strong>Cantidad Actual:</strong> <span className="text-2xl font-bold">{movimientoAEditar.cantidad}</span> bolsas</p>
+                                        
+                                        <div>
+                                            <label className="block text-sm font-bold text-gray-700 mb-2">Nueva Cantidad de Bolsas</label>
+                                            <input
+                                                type="number"
+                                                value={nuevaCantidadEdicion}
+                                                onChange={(e) => setNuevaCantidadEdicion(e.target.value)}
+                                                placeholder="Ingresa la cantidad correcta"
+                                                className="w-full p-3 border-2 border-gray-300 rounded-lg focus:border-orange-500 focus:outline-none text-lg"
+                                            />
+                                        </div>
+                                        <div className="flex gap-4 pt-4">
+                                            <button 
+                                                onClick={() => setMovimientoAEditar(null)}
+                                                className="flex-1 bg-gray-400 text-white py-3 rounded-lg font-bold hover:bg-gray-500"
+                                            >
+                                                Cancelar
+                                            </button>
+                                            <button 
+                                                onClick={editarMovimiento}
+                                                disabled={!nuevaCantidadEdicion || parseInt(nuevaCantidadEdicion) === movimientoAEditar.cantidad}
+                                                className="flex-1 bg-orange-600 text-white py-3 rounded-lg font-bold hover:bg-orange-700 disabled:bg-gray-400"
+                                            >
+                                                Guardar Edición
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="bg-white rounded-xl shadow-lg p-6">
+                                    <h2 className="text-xl font-bold text-gray-800 mb-4">Movimientos Recientes ({movimientosEditables.length})</h2>
+                                    <div className="space-y-2 max-h-96 overflow-y-auto">
+                                        {movimientosEditables.map((item, idx) => (
+                                            <div key={item.id} className={`p-4 rounded-lg border-l-4 shadow-sm flex justify-between items-center ${
+                                                item.tipo === 'produccion' ? 'bg-green-50 border-green-500' : 'bg-red-50 border-red-500'
+                                            }`}>
+                                                <div>
+                                                    <p className="font-bold text-sm text-gray-800">
+                                                        {item.tipo === 'produccion' ? '✓ Producción' : '✗ Venta'} - {item.marca}
+                                                        {item.editado && <span className="text-xs text-yellow-600 ml-2">(EDITADO)</span>}
+                                                    </p>
+                                                    {item.trabajador && <p className="text-xs text-gray-600 mt-1">👤 {item.trabajador}</p>}
+                                                    {item.tipo === 'produccion' && (
+                                                        <p className={`text-xs mt-1 font-semibold ${item.deductValves ? 'text-emerald-500' : 'text-red-500'}`}>
+                                                            Válvulas: {item.deductValves ? 'Deducidas' : 'Ignoradas'}
+                                                        </p>
+                                                    )}
+                                                    <p className="text-xs text-gray-500 mt-1">🕐 {formatearFecha(item.fecha)}</p>
+                                                </div>
+                                                <div className="flex items-center gap-3">
+                                                    <div className="text-right">
+                                                        <p className="text-xl font-bold text-gray-800">{item.cantidad}</p>
+                                                        <p className="text-xs text-gray-500">bolsas</p>
+                                                    </div>
+                                                    <button
+                                                        onClick={() => {
+                                                            setMovimientoAEditar(item);
+                                                            setNuevaCantidadEdicion(item.cantidad.toString());
+                                                        }}
+                                                        className="bg-blue-500 text-white p-3 rounded-full hover:bg-blue-600 transition-colors"
+                                                        title="Editar Cantidad"
+                                                    >
+                                                        ✏️
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                        {movimientosEditables.length === 0 && (
+                                            <div className="text-center py-8 text-gray-400">
+                                                <p className="text-lg">📝 No hay movimientos editables recientes</p>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                );
+            }
+
+            // VISTA ADMIN
+            return (
+                <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 p-4">
+                    <CustomAlert {...mensajeAlerta} />
+                    <ConfirmationModal 
+                        show={confirmacion && confirmacion.message}
+                        message={confirmacion?.message}
+                        onConfirm={confirmacion?.onConfirm}
+                        onCancel={() => setConfirmacion(null)}
+                    />
+                    {/* Modal Reset CON CONTRASEÑA */}
+                    {mostrarModalReset && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                            <div className="bg-white rounded-2xl p-8 max-w-md w-full shadow-2xl">
+                                <h2 className="text-2xl font-bold text-red-600 mb-4">🔒 Reset de Producción</h2>
+                                <p className="text-gray-700 mb-4">¿Estás seguro de que quieres borrar toda la producción del día?</p>
+                                <div className="bg-yellow-50 border-l-4 border-yellow-500 p-4 mb-4">
+                                    <p className="text-sm font-semibold text-yellow-800">⚠️ Esta acción no se puede deshacer. Borra producción de trabajadores y ventas.</p>
+                                </div>
+                                {!isLocalFile && (
+                                    <div className="mb-6">
+                                        <label className="block text-sm font-bold text-gray-700 mb-2">Ingresa la contraseña:</label>
+                                        <input
+                                            type="password"
+                                            value={claveReset}
+                                            onChange={(e) => setClaveReset(e.target.value)}
+                                            placeholder="Contraseña requerida"
+                                            className="w-full p-3 border-2 border-gray-300 rounded-lg focus:border-red-500 focus:outline-none"
+                                            onKeyPress={(e) => e.key === 'Enter' && resetearProduccionDiaria()}
+                                        />
+                                    </div>
+                                )}
+                                <div className="flex gap-4">
+                                    <button 
+                                        onClick={() => {
+                                            setMostrarModalReset(false);
+                                            setClaveReset('');
+                                        }}
+                                        className="flex-1 bg-gray-200 text-gray-800 py-3 rounded-lg font-bold hover:bg-gray-300"
+                                    >
+                                        Cancelar
+                                    </button>
+                                    <button 
+                                        onClick={resetearProduccionDiaria}
+                                        className="flex-1 bg-red-600 text-white py-3 rounded-lg font-bold hover:bg-red-700"
+                                    >
+                                        🔄 Resetear
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Modal MODO EDITOR CON CONTRASEÑA */}
+                    {mostrarModalEditor && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                            <div className="bg-white rounded-2xl p-8 max-w-md w-full shadow-2xl">
+                                <h2 className="text-2xl font-bold text-orange-600 mb-4">🔒 Acceso a Modo Editor</h2>
+                                <p className="text-gray-700 mb-4">Solo personal autorizado puede ingresar a este modo para corregir datos.</p>
+                                <div className="mb-6">
+                                    <label className="block text-sm font-bold text-gray-700 mb-2">Ingresa la contraseña:</label>
+                                    <input
+                                        type="password"
+                                        autocomplete="off"
+                                        value={claveEditor}
+                                        onChange={(e) => setClaveEditor(e.target.value)}
+                                        placeholder="Contraseña requerida"
+                                        className="w-full p-3 border-2 border-gray-300 rounded-lg focus:border-orange-500 focus:outline-none"
+                                        onKeyPress={(e) => e.key === 'Enter' && activarModoEditor()}
+                                    />
+                                </div>
+                                <div className="flex gap-4">
+                                    <button 
+                                        onClick={() => {
+                                            setMostrarModalEditor(false);
+                                            setClaveEditor('');
+                                        }}
+                                        className="flex-1 bg-gray-200 text-gray-800 py-3 rounded-lg font-bold hover:bg-gray-300"
+                                    >
+                                        Cancelar
+                                    </button>
+                                    <button 
+                                        onClick={activarModoEditor}
+                                        className="flex-1 bg-orange-600 text-white py-3 rounded-lg font-bold hover:bg-orange-700"
+                                    >
+                                        ✏️ Entrar al Editor
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Modal Excel */}
+                    {mostrarModalExcel && (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                            <div className="bg-white rounded-2xl p-8 max-w-lg w-full shadow-2xl">
+                                <h2 className="text-2xl font-bold text-green-600 mb-4">📊 Exportar a Excel</h2>
+                                <p className="text-gray-700 mb-4">Se descargará un archivo Excel (.xlsx) con el historial completo de la aplicación, incluyendo el **stock de válvulas**.</p>
+                                <div className="bg-blue-50 border-l-4 border-blue-500 p-4 mb-6">
+                                    <p className="text-sm font-semibold text-blue-800 mb-2">💡 El archivo incluye fórmulas automáticas</p>
+                                    <p className="text-sm text-blue-700">Puedes editar las cantidades y las fórmulas se actualizarán automáticamente en Excel o Google Sheets</p>
+                                </div>
+                                <div className="flex gap-4">
+                                    <button 
+                                        onClick={() => setMostrarModalExcel(false)}
+                                        className="flex-1 bg-gray-200 text-gray-800 py-3 rounded-lg font-bold hover:bg-gray-300"
+                                    >
+                                        Cancelar
+                                    </button>
+                                    <button 
+                                        onClick={() => {
+                                            exportarAExcel();
+                                            setMostrarModalExcel(false);
+                                        }}
+                                        className="flex-1 bg-green-600 text-white py-3 rounded-lg font-bold hover:bg-green-700"
+                                    >
+                                        📥 Descargar Excel
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    <div className="max-w-7xl mx-auto">
+                        <div className="bg-white rounded-2xl shadow-xl p-6 mb-6">
+                            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                                <div>
+                                    <h1 className="text-3xl font-bold text-gray-800 mb-2">📦 Sistema de Inventario</h1>
+                                    <div className="flex items-center gap-2">
+                                        <div className={`w-3 h-3 rounded-full ${conectado ? 'bg-green-500' : 'bg-red-500'} animate-pulse`}></div>
+                                        <span className="text-sm font-semibold text-gray-600">
+                                            {conectado ? '✓ Conectado a Firebase' : (isLocalFile ? 'MODO LOCAL OFFLINE' : '✗ Sin conexión')}
+                                        </span>
+                                    </div>
+                                </div>
+                                <div className="flex flex-wrap gap-3">
+                                    {/* BOTONES */}
+                                    <button onClick={() => setMostrarModalEditor(true)} className="bg-orange-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-orange-700 shadow-lg">
+                                        ✏️ Editor
+                                    </button>
+                                    <button onClick={() => setVista('calendario')} className="bg-orange-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-orange-700 shadow-lg">
+                                        📅 Calendario
+                                    </button>
+                                    <button onClick={() => setMostrarModalExcel(true)} className="bg-green-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-green-700 shadow-lg">
+                                        📊 Excel
+                                    </button>
+                                    <button onClick={() => setMostrarModalReset(true)} className="bg-red-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-red-700 shadow-lg">
+                                        🔄 Reset
+                                    </button>
+                                    <button onClick={() => setVista('trabajador')} className="bg-blue-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-blue-700 shadow-lg">
+                                        👥 Trabajador
+                                    </button>
+                                    <button onClick={() => setVista('configuracion')} className="bg-purple-600 text-white px-4 py-2 rounded-lg font-bold hover:bg-purple-700 shadow-lg">
+                                        ⚙️ Config
+                                    </button>
+                                </div>
+                            </div>
+                            {/* ADVERTENCIA PROMINENTE DE MODO LOCAL */}
+                            {isLocalFile && (
+                                <div className="bg-yellow-100 border-l-4 border-yellow-500 text-yellow-800 p-4 mt-4 rounded-lg">
+                                    <p className="font-bold">🚨 MODO OFFLINE (file://) - NO SE GUARDA</p>
+                                    <p className="text-sm">La aplicación se está ejecutando desde un archivo local. Los cambios son temporales. Para guardar en Firebase, debes iniciar un servidor web local (Ej: `http://localhost:8000`).</p>
+                                </div>
+                            )}
+                        </div>
+                        
+                        {/* NUEVO: PANEL DE RESUMEN Y VÁLVULAS */}
+                        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
+                            <div className="bg-white rounded-xl shadow-lg p-5 border-l-4 border-emerald-500 col-span-2">
+                                <p className="text-xs text-gray-600 font-semibold mb-1">Stock de Válvulas (Componentes)</p>
+                                <p className="text-3xl font-bold text-emerald-700">{datos.valvulas.stock.toLocaleString()}</p>
+                                <p className="text-xs text-gray-500 mt-1">unidades disponibles</p>
+                            </div>
+                            <div className="bg-white rounded-xl shadow-lg p-5 border-l-4 border-blue-500">
+                                <p className="text-xs text-gray-600 font-semibold mb-1">Total Producido</p>
+                                <p className="text-3xl font-bold text-blue-700">{totalProducido}</p>
+                                <p className="text-xs text-gray-500 mt-1">bolsas</p>
+                            </div>
+                            <div className="bg-white rounded-xl shadow-lg p-5 border-l-4 border-red-500">
+                                <p className="text-xs text-gray-600 font-semibold mb-1">Total Vendido</p>
+                                <p className="text-3xl font-bold text-red-700">{totalVendido}</p>
+                                <p className="text-xs text-gray-500 mt-1">bolsas</p>
+                            </div>
+                            <div className="bg-white rounded-xl shadow-lg p-5 border-l-4 border-yellow-500">
+                                <p className="text-xs text-gray-600 font-semibold mb-1">Fecha Actual</p>
+                                <p className="text-lg font-bold text-yellow-700">{new Date().toLocaleDateString('es-ES')}</p>
+                                <p className="text-xs text-gray-500 mt-1">{new Date().toLocaleTimeString('es-ES', {hour: '2-digit', minute: '2-digit'})}</p>
+                            </div>
+                        </div>
+
+                        <div className="bg-white rounded-xl shadow-lg p-6 mb-6">
+                            <h2 className="text-xl font-bold text-gray-800 mb-4">🔻 Registrar Ventas del Día</h2>
+                            <div className="grid md:grid-cols-3 gap-4">
+                                <select value={marcaVenta} onChange={(e) => setMarcaVenta(e.target.value)} className="p-3 border-2 border-gray-300 rounded-lg focus:border-red-500 focus:outline-none font-medium">
+                                    <option value="">-- Seleccionar marca --</option>
+                                    {datos.marcas.map(m => <option key={m} value={m}>{m}</option>)}
+                                </select>
+                                <input 
+                                    type="number"
+                                    value={cantidadVenta}
+                                    onChange={(e) => setCantidadVenta(e.target.value)}
+                                    placeholder="Cantidad vendida"
+                                    className="p-3 border-2 border-gray-300 rounded-lg focus:border-red-500 focus:outline-none"
+                                />
+                                <button 
+                                    onClick={registrarVenta}
+                                    disabled={!marcaVenta || !cantidadVenta || parseInt(cantidadVenta) <= 0}
+                                    className="bg-red-600 text-white py-3 rounded-lg font-bold hover:bg-red-700 shadow-lg disabled:bg-gray-400 disabled:cursor-not-allowed"
+                                >
+                                    Registrar Venta
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="bg-white rounded-xl shadow-lg p-6 mb-6">
+                            <h2 className="text-xl font-bold text-gray-800 mb-4">📊 Inventario Actual por Marca</h2>
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                                {datos.marcas.map(marca => (
+                                    <div key={marca} className="bg-gradient-to-br from-blue-50 to-indigo-50 p-4 rounded-lg border-2 border-blue-300 shadow-md">
+                                        <p className="text-sm font-semibold text-gray-600">{marca}</p>
+                                        <p className="text-3xl font-bold text-blue-700">{inventarioTotal[marca] || 0}</p>
+                                        <p className="text-xs text-gray-500">bolsas disponibles</p>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div className="bg-white rounded-xl shadow-lg p-6 mb-6">
+                            <h2 className="text-xl font-bold text-gray-800 mb-4">👷 Producción por Trabajador</h2>
+                            <div className="space-y-3">
+                                {datos.trabajadores.map(trabajador => (
+                                    <div key={trabajador.nombre} className="border-2 border-gray-200 rounded-lg p-4 hover:border-blue-300 transition-all">
+                                        <h3 className="font-bold text-lg text-gray-800 mb-3 flex items-center gap-2">
+                                            <span className="bg-blue-100 text-blue-700 px-3 py-1 rounded-full text-sm">
+                                                {trabajador.nombre}
+                                            </span>
+                                            <span className="text-sm text-gray-500">
+                                                ({Object.values(trabajador.produccion || {}).reduce((a, b) => a + b, 0)} bolsas totales)
+                                            </span>
+                                            <span className={`text-xs font-bold ${trabajador.deductValves ? 'text-emerald-500' : 'text-red-500'} ml-2`}>
+                                                VÁLVULAS: {trabajador.deductValves ? 'SI' : 'NO'}
+                                            </span>
+                                        </h3>
+                                        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                                            {Object.entries(trabajador.produccion || {}).map(([marca, cant]) => (
+                                                <div key={marca} className="bg-gray-50 p-3 rounded border-l-4 border-blue-500">
+                                                    <p className="text-xs text-gray-600 font-medium">{marca}</p>
+                                                    <p className="text-lg font-bold text-gray-800">{cant}</p>
+                                                </div>
+                                            ))}
+                                            {Object.keys(trabajador.produccion || {}).length === 0 && (
+                                                <p className="col-span-full text-gray-400 text-sm text-center py-2">Sin producción registrada</p>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div className="bg-white rounded-xl shadow-lg p-6">
+                            <h2 className="text-xl font-bold text-gray-800 mb-4 flex items-center gap-2">
+                                📅 Historial de Movimientos Recientes
+                                <span className="text-sm font-normal text-gray-500">
+                                    ({(datos.historial || []).length} registros totales)
+                                </span>
+                            </h2>
+                            <div className="space-y-2 max-h-96 overflow-y-auto">
+                                {(datos.historial || []).slice().reverse().slice(0, 20).map((item, idx) => (
+                                    <div key={idx} className={`p-4 rounded-lg border-l-4 shadow-sm ${
+                                        item.tipo === 'produccion' ? 'bg-green-50 border-green-500' : 
+                                        item.tipo === 'venta' ? 'bg-red-50 border-red-500' : 
+                                        item.tipo === 'edicion' ? 'bg-yellow-50 border-yellow-500' :
+                                        'bg-gray-50 border-gray-500'
+                                    }`}>
+                                        <div className="flex justify-between items-start">
+                                            <div>
+                                                <p className="font-bold text-sm text-gray-800">
+                                                    {item.tipo === 'produccion' ? '✓ Producción' : 
+                                                     item.tipo === 'venta' ? '✗ Venta' : 
+                                                     item.tipo === 'edicion' ? '✏️ Edición (CORRECCIÓN)' : 
+                                                     '🔄 Reset'} {item.marca ? `- ${item.marca}` : ''}
+                                                </p>
+                                                {item.trabajador && <p className="text-xs text-gray-600 mt-1">👤 {item.trabajador}</p>}
+                                                {item.descripcion && <p className="text-xs text-gray-600 mt-1">{item.descripcion}</p>}
+                                                {item.editado && item.tipo !== 'edicion' && <p className="text-xs text-orange-600 mt-1 font-semibold">EDITADO</p>}
+                                                <p className="text-xs text-gray-500 mt-1">🕐 {formatearFecha(item.fecha)}</p>
+                                            </div>
+                                            {item.cantidad && item.tipo !== 'edicion' && (
+                                                <div className="text-right">
+                                                    <p className="text-2xl font-bold text-gray-800">{item.cantidad}</p>
+                                                    <p className="text-xs text-gray-500">bolsas</p>
+                                                </div>
+                                            )}
+                                            {item.nuevaCantidad && item.tipo === 'edicion' && (
+                                                <div className="text-right">
+                                                    <p className="text-xl font-bold text-gray-800">Nuevo: {item.nuevaCantidad}</p>
+                                                    <p className="text-xs text-gray-500">bolsas</p>
+                                                    <p className="text-xs text-gray-500">Anterior: {item.movimientoOriginal.cantidad}</p>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                                {(datos.historial || []).length === 0 && (
+                                    <div className="text-center py-8 text-gray-400">
+                                        <p className="text-lg">📝 No hay movimientos registrados aún</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        ReactDOM.render(<App />, document.getElementById('root'));
+    </script>
+</body>
+</html>
